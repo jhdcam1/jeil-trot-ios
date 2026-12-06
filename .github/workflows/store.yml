@@ -1,0 +1,23 @@
+name: App Store listing
+on:
+  workflow_dispatch:
+    inputs:
+      submit: { description: "심사 제출(submit)", default: "no" }
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Listing
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          mkdir -p ~/.appstoreconnect/private_keys
+          KID=$(printf '%s' "$ASC_KEY_ID" | LC_ALL=C tr -cd 'A-Z0-9')
+          printf '%s\n' "$ASC_KEY_P8" > ~/.appstoreconnect/private_keys/AuthKey_$KID.p8
+          pip3 install -q pyjwt cryptography requests
+          python3 .github/asc_store.py "$KID" "$(printf '%s' "$ASC_ISSUER_ID" | LC_ALL=C tr -cd 'a-f0-9-')" "${{ github.event.inputs.submit }}"
+          rm -rf ~/.appstoreconnect
