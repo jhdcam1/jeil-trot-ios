@@ -4,6 +4,7 @@ import AVFoundation
 import AppTrackingTransparency
 import GoogleMobileAds
 import UserMessagingPlatform
+import StoreKit
 
 let HOME = URL(string: "https://trot.jmv1.app/")!
 
@@ -33,8 +34,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 }
 
-final class RadioController: UIViewController, WKNavigationDelegate, WKUIDelegate, BannerViewDelegate {
+final class RadioController: UIViewController, WKNavigationDelegate, WKUIDelegate, BannerViewDelegate, WKScriptMessageHandler {
     var web: WKWebView!
+    let shop = Shop()
     var banner: BannerView!
     var bannerH: NSLayoutConstraint!
     var offline: UIView!
@@ -49,7 +51,10 @@ final class RadioController: UIViewController, WKNavigationDelegate, WKUIDelegat
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         cfg.websiteDataStore = .default()
-        cfg.applicationNameForUserAgent = "TrotBangsongIOS/1.1"
+        cfg.applicationNameForUserAgent = "TrotBangsongIOS/1.2"
+        let pay = "window.TrotPay={store:function(){return 'apple'},buy:function(id){webkit.messageHandlers.trotPay.postMessage({a:'buy',id:String(id)})},finishBuy:function(t){webkit.messageHandlers.trotPay.postMessage({a:'finish',id:String(t)})},restoreBuy:function(){webkit.messageHandlers.trotPay.postMessage({a:'restore',id:''})}};"
+        cfg.userContentController.addUserScript(WKUserScript(source: pay, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        cfg.userContentController.add(self, name: "trotPay")
         web = WKWebView(frame: .zero, configuration: cfg)
         web.navigationDelegate = self
         web.uiDelegate = self
@@ -79,6 +84,8 @@ final class RadioController: UIViewController, WKNavigationDelegate, WKUIDelegat
             banner.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)])
 
         offline = makeOffline()
+        shop.send = { [weak self] code in self?.web.evaluateJavaScript(code, completionHandler: nil) }
+        shop.listen()
         web.load(URLRequest(url: HOME, cachePolicy: .reloadRevalidatingCacheData))
     }
 
@@ -138,6 +145,17 @@ final class RadioController: UIViewController, WKNavigationDelegate, WKUIDelegat
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { offline.isHidden = true }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
 
+    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+        guard let b = m.body as? [String: Any], let a = b["a"] as? String else { return }
+        let id = b["id"] as? String ?? ""
+        switch a {
+        case "buy": shop.buy(id)
+        case "finish": shop.finish(id)
+        case "restore": shop.restore()
+        default: break
+        }
+    }
+
     func showOffline() { offline.isHidden = false; view.bringSubviewToFront(offline) }
     func makeOffline() -> UIView {
         let v = UIView(); v.backgroundColor = view.backgroundColor; v.isHidden = true
@@ -182,5 +200,62 @@ final class Ads {
         guard !begun, ConsentInformation.shared.canRequestAds else { return }
         begun = true
         MobileAds.shared.start { _ in DispatchQueue.main.async { ready() } }
+    }
+}
+
+// 크레딧 충전 (StoreKit 2 소모성 상품) — 서버(/api/iap/verify)가 JWS를 확인한 뒤 finish
+final class Shop {
+    var send: ((String) -> Void)?
+    private var held: [String: Transaction] = [:]
+    private var updates: Task<Void, Never>?
+
+    func listen() {
+        updates = Task { [weak self] in
+            for await r in Transaction.updates { await self?.handle(r) }
+        }
+    }
+    @MainActor private func js(_ code: String) { send?(code) }
+    @MainActor private func fail(_ why: String) { js("window.onBuyFail&&window.onBuyFail('\(why)')") }
+
+    @MainActor private func handle(_ r: VerificationResult<Transaction>) {
+        let t: Transaction
+        switch r { case .verified(let v): t = v; case .unverified(let v, _): t = v }
+        if t.revocationDate != nil { return }
+        let key = String(t.id)
+        held[key] = t
+        let o: [String: Any] = ["store": "apple", "jws": r.jwsRepresentation, "token": key, "product": t.productID]
+        if let d = try? JSONSerialization.data(withJSONObject: o), let s = String(data: d, encoding: .utf8) {
+            js("window.onPurchase&&window.onPurchase(\(s))")
+        }
+    }
+
+    func buy(_ id: String) {
+        Task { @MainActor in
+            do {
+                guard let p = try await Product.products(for: [id]).first else { fail("item"); return }
+                let res = try await p.purchase()
+                switch res {
+                case .success(let r): handle(r)
+                case .userCancelled: fail("cancel")
+                case .pending: fail("pending")
+                @unknown default: fail("error")
+                }
+            } catch { fail("error") }
+        }
+    }
+
+    func finish(_ id: String) {
+        Task { @MainActor in
+            if let t = held.removeValue(forKey: id) { await t.finish(); return }
+            for await r in Transaction.unfinished {
+                if case .verified(let t) = r, String(t.id) == id { await t.finish() }
+            }
+        }
+    }
+
+    func restore() {
+        Task { @MainActor in
+            for await r in Transaction.unfinished { handle(r) }
+        }
     }
 }
