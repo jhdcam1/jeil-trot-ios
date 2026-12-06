@@ -1,0 +1,80 @@
+name: TestFlight
+on:
+  workflow_dispatch:
+jobs:
+  upload:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode
+        run: X=$(ls -d /Applications/Xcode*.app | sort -V | tail -1); sudo xcode-select -s "$X"; xcodebuild -version
+      - name: Project
+        run: brew install xcodegen && xcodegen generate
+      - name: Signing (manual)
+        env:
+          DIST_P12: ${{ secrets.DIST_P12 }}
+          DIST_P12_PASS: ${{ secrets.DIST_P12_PASS }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          KC=$RUNNER_TEMP/sign.keychain-db; KP=$(openssl rand -hex 16)
+          security create-keychain -p "$KP" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KP" "$KC"
+          printf '%s' "$DIST_P12" | LC_ALL=C tr -cd 'A-Za-z0-9+/=' | base64 --decode > $RUNNER_TEMP/dist.p12
+          PASS=$(printf '%s' "$DIST_P12_PASS" | LC_ALL=C tr -cd 'A-Za-z0-9')
+          security import $RUNNER_TEMP/dist.p12 -P "$PASS" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KP" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KC"
+          rm -f $RUNNER_TEMP/dist.p12
+          mkdir -p ~/.appstoreconnect/private_keys
+          KID=$(printf '%s' "$ASC_KEY_ID" | LC_ALL=C tr -cd 'A-Z0-9')
+          printf '%s\n' "$ASC_KEY_P8" > ~/.appstoreconnect/private_keys/AuthKey_$KID.p8
+          pip3 install --break-system-packages -q pyjwt cryptography requests || pip3 install -q pyjwt cryptography requests
+          python3 .github/asc_profile.py "$KID" "$(printf '%s' "$ASC_ISSUER_ID" | LC_ALL=C tr -cd 'a-f0-9-')"
+      - name: Archive
+        run: |
+          xcodebuild -project TrotBangsong.xcodeproj -scheme TrotBangsong -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/App.xcarchive \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            archive > archive.log 2>&1 || (grep -E "error:" archive.log | sort -u | head -60; exit 1)
+          tail -5 archive.log
+      - name: IPA
+        run: |
+          cat > export.plist <<'P'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>method</key><string>app-store-connect</string>
+          <key>destination</key><string>export</string>
+          <key>teamID</key><string>THS3D2M27Z</string>
+          <key>signingStyle</key><string>manual</string>
+          <key>signingCertificate</key><string>Apple Distribution</string>
+          <key>provisioningProfiles</key><dict><key>kr.jmv.trot</key><string>TrotBangsong AppStore</string></dict>
+          <key>manageAppVersionAndBuildNumber</key><false/>
+          <key>uploadSymbols</key><true/>
+          </dict></plist>
+          P
+          xcodebuild -exportArchive -archivePath build/App.xcarchive -exportOptionsPlist export.plist -exportPath build/export \
+            > export.log 2>&1 || (tail -60 export.log; exit 1)
+          ls -la build/export
+      - name: Upload to App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          IPA=$(ls build/export/*.ipa | head -1)
+          KID=$(printf '%s' "$ASC_KEY_ID" | LC_ALL=C tr -cd 'A-Z0-9'); ISS=$(printf '%s' "$ASC_ISSUER_ID" | LC_ALL=C tr -cd 'a-f0-9-')
+          xcrun altool --upload-app -f "$IPA" -t ios --apiKey "$KID" --apiIssuer "$ISS" > upload.log 2>&1 || (tail -40 upload.log; exit 1)
+          tail -20 upload.log
+      - name: Clean keys
+        if: always()
+        run: |
+          rm -rf ~/.appstoreconnect ~/Library/MobileDevice/Provisioning\ Profiles/trot.mobileprovision
+          security delete-keychain $RUNNER_TEMP/sign.keychain-db 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: testflight-log, path: "*.log" }

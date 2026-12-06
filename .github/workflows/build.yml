@@ -1,0 +1,17 @@
+name: Build check (simulator)
+on: { push: { branches: [main] }, workflow_dispatch: {} }
+jobs:
+  sim:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode
+        run: X=$(ls -d /Applications/Xcode*.app | sort -V | tail -1); sudo xcode-select -s "$X"
+      - name: Build
+        run: |
+          brew install xcodegen >/dev/null && xcodegen generate
+          xcodebuild -project TrotBangsong.xcodeproj -scheme TrotBangsong -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath dd CODE_SIGNING_ALLOWED=NO build > build.log 2>&1 || (grep -E "error:" build.log | sort -u | head -40; exit 1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: build-log, path: "*.log" }
