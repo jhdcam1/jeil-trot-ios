@@ -21,14 +21,22 @@ if SUBMIT:
         if rs['attributes']['state'] in ('WAITING_FOR_REVIEW', 'READY_FOR_REVIEW'):
             print('cancel review', rs['id'], rs['attributes']['state'])
             call('PATCH', f"/v1/reviewSubmissions/{rs['id']}", json={'data': {'type': 'reviewSubmissions', 'id': rs['id'], 'attributes': {'canceled': True}}})
-    for i in range(30):
-        st = [v['attributes']['appStoreState'] for v in call('GET', f'/v1/apps/{AID}/appStoreVersions', params={'filter[platform]': 'IOS'})['data']]
-        print('version states', st)
-        if any(x in ('PREPARE_FOR_SUBMISSION', 'DEVELOPER_REJECTED', 'REJECTED', 'METADATA_REJECTED') for x in st): break
-        time.sleep(20)
+EDIT = ('PREPARE_FOR_SUBMISSION', 'DEVELOPER_REJECTED', 'REJECTED', 'METADATA_REJECTED')
+DONE = ('READY_FOR_SALE', 'REPLACED_WITH_NEW_VERSION', 'REMOVED_FROM_SALE', 'DEVELOPER_REMOVED_FROM_SALE', 'READY_FOR_DISTRIBUTION')
+for i in range(30):
+    st = [v['attributes']['appStoreState'] for v in call('GET', f'/v1/apps/{AID}/appStoreVersions', params={'filter[platform]': 'IOS'})['data']]
+    print('version states', st)
+    if any(x in EDIT for x in st): break
+    if all(x in DONE for x in st):
+        # 이전 버전이 이미 출시됨 → 새 버전 만들기
+        r = call('POST', '/v1/appStoreVersions', json={'data': {'type': 'appStoreVersions', 'attributes': {'platform': 'IOS', 'versionString': M.get('version', '1.1.0')},
+            'relationships': {'app': {'data': {'type': 'apps', 'id': AID}}}}})
+        print('new version', r.get('data', {}).get('id')); time.sleep(5); continue
+    time.sleep(20)
 
 # 앱 정보: 카테고리·이름·부제·개인정보
-info = [x for x in call('GET', f'/v1/apps/{AID}/appInfos')['data'] if x['attributes'].get('appStoreState') not in ('READY_FOR_SALE',)][0]
+infos = call('GET', f'/v1/apps/{AID}/appInfos')['data']
+info = ([x for x in infos if x['attributes'].get('appStoreState') not in ('READY_FOR_SALE',) and x['attributes'].get('state') not in ('READY_FOR_DISTRIBUTION',)] or infos)[0]
 call('PATCH', f"/v1/appInfos/{info['id']}", json={'data': {'type': 'appInfos', 'id': info['id'], 'relationships': {
     'primaryCategory': {'data': {'type': 'appCategories', 'id': 'MUSIC'}},
     'secondaryCategory': {'data': {'type': 'appCategories', 'id': 'ENTERTAINMENT'}}}}})
