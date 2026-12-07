@@ -51,8 +51,8 @@ final class RadioController: UIViewController, WKNavigationDelegate, WKUIDelegat
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         cfg.websiteDataStore = .default()
-        cfg.applicationNameForUserAgent = "TrotBangsongIOS/1.2"
-        let pay = "window.TrotPay={store:function(){return 'apple'},buy:function(id){webkit.messageHandlers.trotPay.postMessage({a:'buy',id:String(id)})},finishBuy:function(t){webkit.messageHandlers.trotPay.postMessage({a:'finish',id:String(t)})},restoreBuy:function(){webkit.messageHandlers.trotPay.postMessage({a:'restore',id:''})}};"
+        cfg.applicationNameForUserAgent = "TrotBangsongIOS/1.3"
+        let pay = "window.TrotPay={store:function(){return 'apple'},buy:function(id){webkit.messageHandlers.trotPay.postMessage({a:'buy',id:String(id)})},finishBuy:function(t){webkit.messageHandlers.trotPay.postMessage({a:'finish',id:String(t)})},restoreBuy:function(){webkit.messageHandlers.trotPay.postMessage({a:'restore',id:''})},review:function(){webkit.messageHandlers.trotPay.postMessage({a:'review',id:''})}};"
         cfg.userContentController.addUserScript(WKUserScript(source: pay, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.add(self, name: "trotPay")
         web = WKWebView(frame: .zero, configuration: cfg)
@@ -86,6 +86,13 @@ final class RadioController: UIViewController, WKNavigationDelegate, WKUIDelegat
         offline = makeOffline()
         shop.send = { [weak self] code in self?.web.evaluateJavaScript(code, completionHandler: nil) }
         shop.listen()
+        // 트롯 TV: 앱이 가려지면 유튜브 영상은 반드시 멈추고(유튜브 정책), 보고 있었다면 라디오로 이어 듣기
+        NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.web.evaluateJavaScript("window.tvHide&&window.tvHide()", completionHandler: nil)
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.web.evaluateJavaScript("window.tvHide&&window.tvHide()", completionHandler: nil)
+        }
         web.load(URLRequest(url: HOME, cachePolicy: .reloadRevalidatingCacheData))
     }
 
@@ -152,6 +159,9 @@ final class RadioController: UIViewController, WKNavigationDelegate, WKUIDelegat
         case "buy": shop.buy(id)
         case "finish": shop.finish(id)
         case "restore": shop.restore()
+        case "review":
+            // 애플 정책: 별점 요청은 애플 기본 창으로만 (1년에 3번까지 실제로 뜸)
+            if let sc = view.window?.windowScene { AppStore.requestReview(in: sc) }
         default: break
         }
     }
